@@ -1,168 +1,70 @@
 # Kalam Pay Gateway
 
-A public, multi-user UPI payment gateway website with automatic payment
-verification. Original branding/design — an independent tool, **not affiliated
-with FamPay, Google, NPCI or any bank**.
+**Everything is in the Android app. This website only shows the payment page.**
 
-- Customers pay **directly to each user's own UPI ID** — the gateway never holds money.
-- Automatic verification reads payment-notification emails in the user's own
-  Gmail inbox (IMAP + Google App Password) and matches the exact unique
-  payable amount. One payment can never verify two orders (UTR + email dedupe).
-- Colourful premium liquid-crystal glass UI, with a lighter mobile mode
-  (no heavy blur/animation on small/coarse screens).
+- The app holds settings, orders, reports, API key and payment confirmation.
+- Customer opens a payment link → sees QR + exact amount + payee + countdown
+  → scans and pays → the page shows big **Payment Success**.
+- Confirmation comes from the app: it verifies the exact amount from the
+  bank SMS / UPI app notification on the receiving phone, then securely
+  tells this server. A click on the payment page can never mark success.
+- No website register, login, dashboard, settings or Gmail setup.
+- Payments go directly to the UPI ID saved in the app — the gateway never
+  holds money. Not affiliated with FamPay, Google, NPCI or any bank.
 
-## Features
+## How it works
 
-- Public landing page, pricing (Free plan), FAQ, Terms, Privacy
-- Register/login (terms + under-18 guardian-consent wording), hashed passwords,
-  JWT auth, strict per-user data isolation, disable flag, password change,
-  delete account + stored Gmail credential
-- Dashboard: today/total orders, success amount/rate, pending, setup checklist,
-  recent orders, create test order
-- Wallet settings: UPI ID, payee name, Gmail + App Password (encrypted at rest,
-  never returned/logged), IMAP test, auto-verify toggle, disconnect/delete
-  credential, webhook URL + secret (show once/regenerate), order expiry
-- API keys: shown once, stored hashed, masked list, revoke, `X-Api-Key`
-  header only (never accepted in URL/query)
-- `POST /api/create-order` → `order_id`, `amount`, unique `payable_amount`
-  (small paise offset), `payment_url`, `qr_code_url`, `upi_intent`, `expires_at`;
-  idempotency-key support; `GET /api/orders/{order_id}` status check
-- Public payment page `/pay/{order_id}`: server-generated QR PNG, exact payable
-  amount, countdown, live status polling, SUCCESS + redirect, EXPIRED state
-- Gmail IMAP worker (separate entrypoint + embedded single-runner fallback in
-  the web service via DB claim/heartbeat), conservative email parsing
-  (ambiguous/no match = stays pending, never guesses), order expiry
-- Signed webhooks (HMAC-SHA256) for `payment.success` / `payment.expired`,
-  outbox table with retry/backoff, delivery log, test webhook button
-- Orders page: search/filter/pagination/detail/CSV export
-- API docs page with curl + signature-verification examples
-- Super-admin (seeded from `ADMIN_EMAIL`/`ADMIN_PASSWORD`): users, disable/enable,
-  platform stats, recent orders — admin can never see Gmail passwords or full API keys
-- Security: secure headers, configurable CORS, input validation, ORM queries,
-  rate limiting (auth/create-order/public status), audit log, secrets via env only
+1. App auto-generates an app secret + API key on first use (stored only in
+   the app) and registers with the server automatically. The server stores
+   only SHA-256 hashes. Default server URL is prefilled in the app.
+2. **Website Pay Link** in the app sends amount/title + saved UPI ID/payee
+   name; the server creates an order with a unique exact payable amount
+   (small paise offset) and returns `https://…/pay/{id}` + QR.
+3. Customer pays the exact amount. The app's strict SMS/notification
+   verification marks the order SUCCESS in the app (celebration + voice)
+   and calls `POST /api/app/orders/{id}/mark-success` (app-secret auth,
+   queued/retry when offline) so the payment page flips to Payment Success.
+4. Other websites use the app's API key: `POST /api/create-order` with
+   `X-Api-Key` creates a pay-link order; the app polls
+   `GET /api/app/orders/pending`, imports it, verifies it the same way,
+   marks the server SUCCESS and fires its outbound webhook.
+   `GET /api/orders/{order_id}` with `X-Api-Key` returns the status.
 
-## Architecture
-
-```
-frontend/   React + TypeScript + Tailwind (Vite) — landing, auth, dashboard,
-            orders, settings, API keys, webhooks, docs, admin, /pay page
-backend/
-  app.py    FastAPI app: auth, settings, API keys, orders, payment page data,
-            Gmail parser/matching, webhooks, admin, worker cycle, static hosting
-  worker.py Background worker entrypoint (same code, claim/heartbeat)
-tests/      pytest backend test suite
-Dockerfile  Builds frontend, serves it from FastAPI
-render.yaml Render Blueprint: web service + worker + PostgreSQL
-```
-
-Database: SQLite locally, PostgreSQL in production via `DATABASE_URL`.
-
-## Run locally
+## API
 
 ```bash
-# Backend
-cd backend
-python3 -m venv ../.venv && ../.venv/bin/pip install -r requirements.txt
-SECRET_KEY=dev-secret ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=change-me \
-  ../.venv/bin/uvicorn app:app --reload --port 8000
-
-# Frontend (separate terminal, for development)
-cd frontend && npm install && npm run dev
-# …or production build served by FastAPI:
-npm run build   # then open http://localhost:8000
-```
-
-Optional separate worker locally: `cd backend && python worker.py`
-(the web service already runs an embedded fallback poller; the DB claim
-ensures only one of them polls at a time).
-
-## Deploy on Render (Blueprint)
-
-1. Push this folder to a **new** GitHub repository (do not reuse the Telegram
-   bot repo). Never commit `.env` or real secrets.
-2. Render Dashboard → **New → Blueprint** → select the repository.
-   `render.yaml` creates (free start, no paid worker):
-   - `kalam-pay-gateway` (web, Docker, free plan, embedded verification worker)
-   - `kalam-pay-db` (PostgreSQL, free plan)
-   `SECRET_KEY` is generated on the web service; `DATABASE_URL` comes from
-   the database — the blueprint wires this for you.
-3. When prompted, set:
-   - `PUBLIC_BASE_URL` = your web URL, e.g. `https://kalam-pay-gateway.onrender.com`
-     (update it if you add a custom domain)
-   - `ADMIN_EMAIL` / `ADMIN_PASSWORD` = your super-admin login (web service)
-4. Deploy. Open the web URL, register your account, and log in as admin with
-   `ADMIN_EMAIL` to check the Admin page.
-5. **24/7 note:** free web services sleep when idle, so Gmail verification
-   pauses while asleep (the payment page still wakes it when a customer
-   opens a pay link). For real 24/7 use, upgrade the web service to an
-   always-on paid plan later.
-
-## User setup (each registered user)
-
-1. Register and login.
-2. **Settings →** enter UPI ID + payee name.
-3. In Gmail: Settings → Forwarding and POP/IMAP → **Enable IMAP**.
-   In Google Account → Security → 2-Step Verification → **App passwords**,
-   create an App Password. Paste the Gmail address + App Password into
-   **Settings** on the deployed dashboard only (never share it in chat),
-   enable auto-verification, Save, then **Test Gmail Connection**.
-4. **API Keys →** generate a key and copy it (shown once).
-5. Optional: set a webhook URL in Settings and copy the webhook secret.
-6. **Dashboard → Create Test Order** with a small amount (e.g. ₹10), pay the
-   exact payable amount (₹10.01) from another UPI app, and confirm the page
-   turns SUCCESS automatically.
-
-## API reference
-
-Create order:
-
-```bash
-curl -X POST https://your-domain.com/api/create-order \
+# Create order (other websites, key from the app API screen)
+curl -X POST https://kalam-pay-gateway.onrender.com/api/create-order \
   -H "X-Api-Key: YOUR_API_KEY" -H "Content-Type: application/json" \
-  -H "Idempotency-Key: my-unique-ref-123" \
-  -d '{"amount":100,"customer_name":"Ravi","customer_email":"ravi@example.com",
-       "redirect_url":"https://your-site.com/thanks",
-       "webhook_url":"https://your-site.com/webhook","reference":"ORDER-123"}'
+  -d '{"amount":100,"customer_name":"Ravi","reference":"ORDER-1"}'
+# -> order_id, amount, payable_amount (exact), payment_url, qr_code_url,
+#    upi_intent, expires_at, status PENDING
+
+curl https://kalam-pay-gateway.onrender.com/api/orders/ORDER_ID \
+  -H "X-Api-Key: YOUR_API_KEY"
+# -> status PENDING / SUCCESS / EXPIRED / FAILED. Deliver only on SUCCESS.
 ```
 
-Response: `success`, `order_id`, `amount`, `payable_amount`, `status` (PENDING),
-`payment_url`, `qr_code_url`, `upi_intent`, `expires_at`. Redirect the customer
-to `payment_url`.
+App-only endpoints (used by the Android app, `X-App-Id` + `X-App-Secret`
+headers): `POST /api/app/register`, `POST /api/app/pay-links`,
+`GET /api/app/orders/pending`, `POST /api/app/orders/{id}/mark-success`.
 
-Check status: `GET /api/orders/{order_id}` with `X-Api-Key` header.
-Statuses: `PENDING`, `SUCCESS`, `EXPIRED`, `FAILED`.
+## Deploy on Render
 
-Webhook (on success/expire): POST JSON with headers `X-KalamPay-Event`,
-`X-KalamPay-Timestamp`, `X-KalamPay-Signature: sha256=<HMAC-SHA256 of raw body
-using your webhook secret>`. Verify the signature and re-check order status on
-your server before delivering goods. Retries: up to 5 attempts with backoff.
+`render.yaml` Blueprint: free web service (Docker, embedded expiry/webhook
+worker) + free PostgreSQL. Set `PUBLIC_BASE_URL` to the web URL.
+`SECRET_KEY` is generated by Render; `DATABASE_URL` comes from the database.
+No admin/Gmail settings are needed. Free services sleep when idle — opening
+a payment link wakes the service; upgrade later for 24/7.
 
-## Security & privacy notes
+Old website accounts/orders data is preserved in the database (additive
+changes only) but the old dashboard/login APIs return 410.
 
-- Gmail App Passwords and webhook secrets are encrypted with a key derived
-  from `SECRET_KEY`; API keys/passwords are stored hashed. Plaintext secrets
-  are never returned by the API or logged. **If you change `SECRET_KEY`,
-  stored Gmail credentials can no longer be decrypted** — users must reconnect.
-- Keep `SECRET_KEY`, `ADMIN_PASSWORD` and `DATABASE_URL` only in Render
-  Environment settings. Restrict `CORS_ORIGINS` to your domain in production.
-- Rate limits are in-memory per instance; use a reverse proxy/WAF for stricter limits.
-
-## Known limits
-
-- Email-based verification is **not** a bank/UPI settlement guarantee. It
-  depends on credit-notification emails arriving and containing the amount.
-  Ambiguous emails never auto-verify. Always live-test with a small amount,
-  and verify important payments in your UPI/bank app.
-- Payable amount = amount + a few paise (unique per pending order). Customers
-  must pay the exact payable amount shown on the QR page.
-- The worker/hosting must stay awake 24/7 for timely verification.
-- No refunds, settlements, or dispute handling — money moves directly
-  between customer and the user's UPI account.
-
-## Tests
+## Run locally / tests
 
 ```bash
-.venv/bin/pip install -r backend/requirements.txt pytest httpx
-.venv/bin/python -m pytest tests -q
-cd frontend && npm install && npm run build
+python3 -m venv .venv && .venv/bin/pip install -r backend/requirements.txt pytest httpx
+cd backend && SECRET_KEY=dev ../.venv/bin/uvicorn app:app --port 8000
+cd frontend && npm install && npm run build   # payment page only
+.venv/bin/python -m pytest tests/ -q
 ```

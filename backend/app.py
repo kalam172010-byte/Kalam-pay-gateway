@@ -1,8 +1,11 @@
-"""Kalam Pay Gateway - public multi-user UPI payment verification gateway.
+"""Kalam Pay Gateway - app-controlled UPI payment links.
 
-Payments go directly to each user's own UPI ID. Automatic verification is
-based on payment-notification emails in the user's own Gmail inbox.
-Not affiliated with FamPay or Google.
+Everything (settings, orders, API, confirmation) lives in the Android app.
+The website only shows the customer payment page: QR + exact amount +
+countdown, then Payment Success after the app verifies the payment by
+SMS/notification and securely tells this server. No website register,
+login, dashboard or Gmail setup. Payments go directly to the UPI ID
+saved in the app. Not affiliated with FamPay or Google.
 """
 import base64, csv, hashlib, hmac, io, imaplib, json, os, re, secrets, threading, time, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
@@ -17,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, func, inspect, text
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 import qrcode
 
@@ -102,6 +105,23 @@ class Order(Base):
     created_at = Column(DateTime, default=utcnow, index=True)
     expires_at = Column(DateTime, nullable=False)
     paid_at = Column(DateTime, nullable=True)
+    # App-only flow (additive): which app account owns this order and where
+    # it came from: "website" (app-created pay link) or "api" (other website).
+    app_account_id = Column(String(100), nullable=True, index=True)
+    source = Column(String(20), default="")
+
+class AppAccount(Base):
+    """One Android app installation. Only hashes of its secret/API key are
+    stored; the raw values never leave the phone except over TLS to register."""
+    __tablename__ = "app_accounts"
+    id = Column(String(100), primary_key=True)          # app-generated id
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True, nullable=False)
+    secret_hash = Column(String(80), nullable=False)
+    api_key_hash = Column(String(80), unique=True, nullable=False, index=True)
+    upi_id = Column(String(120), default="")
+    payee_name = Column(String(120), default="")
+    created_at = Column(DateTime, default=utcnow)
+    last_seen_at = Column(DateTime, default=utcnow)
 
 class ProcessedEmail(Base):
     __tablename__ = "processed_emails"
@@ -148,6 +168,19 @@ class RunnerClaim(Base):
     heartbeat_at = Column(DateTime, nullable=True)
 
 Base.metadata.create_all(engine)
+
+def _additive_migrations():
+    """Add new columns to existing tables without touching existing data."""
+    insp = inspect(engine)
+    if "orders" in insp.get_table_names():
+        cols = {c["name"] for c in insp.get_columns("orders")}
+        with engine.begin() as conn:
+            if "app_account_id" not in cols:
+                conn.execute(text("ALTER TABLE orders ADD COLUMN app_account_id VARCHAR(100)"))
+            if "source" not in cols:
+                conn.execute(text("ALTER TABLE orders ADD COLUMN source VARCHAR(20) DEFAULT ''"))
+
+_additive_migrations()
 
 # ---------- crypto / auth helpers ----------
 _fernet = Fernet(base64.urlsafe_b64encode(hashlib.sha256(SECRET_KEY.encode()).digest()))
@@ -262,6 +295,7 @@ def order_public(order, request=None, detail=False):
          "payment_url": f"{b}/pay/{order.id}", "qr_code_url": f"{b}/api/pay/{order.id}/qr.png",
          "upi_intent": upi_intent(order), "expires_at": iso(order.expires_at), "created_at": iso(order.created_at),
          "paid_at": iso(order.paid_at), "utr": order.utr or None, "note": order.note or "",
+         "title": order.note or "", "source": getattr(order, "source", "") or "",
          "reference": order.reference or ""}
     if detail:
         d.update({"customer_name": order.customer_name, "customer_email": order.customer_email,
@@ -460,7 +494,10 @@ def run_worker_cycle():
     try:
         if not try_claim(db): return {"skipped": True}
         matched = 0
-        enabled = db.query(WalletSettings).filter_by(auto_verify_enabled=True).all()
+        # App-only flow: verification happens in the Android app (SMS /
+        # notification). Gmail polling stays OFF unless explicitly enabled.
+        enabled = (db.query(WalletSettings).filter_by(auto_verify_enabled=True).all()
+                   if os.getenv("ENABLE_GMAIL_WORKER") == "1" else [])
         for s in enabled:
             if not s.gmail_app_password_enc: continue
             user = db.get(User, s.user_id)
@@ -497,10 +534,24 @@ async def security_headers(request, call_next):
     resp.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api/") else resp.headers.get("Cache-Control", "public")
     return resp
 
+LEGACY_BLOCKED_PREFIXES = ("/api/auth/", "/api/settings", "/api/api-keys",
+                           "/api/dashboard", "/api/test-order", "/api/webhooks",
+                           "/api/audit", "/api/admin/")
+
+@app.middleware("http")
+async def app_only_guard(request, call_next):
+    path = request.url.path
+    if path.startswith(LEGACY_BLOCKED_PREFIXES) or path in ("/api/orders", "/api/orders/export.csv"):
+        return JSONResponse(
+            {"detail": "Website dashboard removed. Everything is in the "
+                       "Kalam Pay Gateway app; this website only shows payment pages."},
+            status_code=410)
+    return await call_next(request)
+
 @app.on_event("startup")
 def startup():
     Base.metadata.create_all(engine)
-    if ADMIN_EMAIL and ADMIN_PASSWORD:
+    if os.getenv("ENABLE_LEGACY_ADMIN") == "1" and ADMIN_EMAIL and ADMIN_PASSWORD:
         db = SessionLocal()
         try:
             admin = db.query(User).filter_by(email=ADMIN_EMAIL).first()
@@ -515,7 +566,7 @@ def startup():
         threading.Thread(target=worker_loop, daemon=True).start()
 
 @app.get("/api/health")
-def health(): return {"ok": True, "app": APP_NAME}
+def health(): return {"ok": True, "app": APP_NAME, "mode": "app-only-payment-page"}
 
 class RegisterIn(BaseModel):
     name: str; username: str; email: str; password: str; accept_terms: bool = False
@@ -666,9 +717,10 @@ def user_from_api_key(request, db):
     return user
 
 def create_order_for_user(db, user, amount, customer_name="", customer_email="",
-                          redirect_url="", webhook_url="", note="", reference="", idempotency_key=None):
+                          redirect_url="", webhook_url="", note="", reference="", idempotency_key=None,
+                          source="", app_account_id=None, expiry_minutes=None):
     settings = get_settings(db, user.id)
-    if not settings.upi_id: raise HTTPException(422, "Set your UPI ID in Wallet Settings first")
+    if not settings.upi_id: raise HTTPException(422, "Save your UPI ID in the app Settings first")
     if redirect_url and not valid_url(redirect_url): raise HTTPException(422, "Invalid redirect_url")
     if webhook_url and not valid_url(webhook_url): raise HTTPException(422, "Invalid webhook_url")
     if idempotency_key:
@@ -692,7 +744,8 @@ def create_order_for_user(db, user, amount, customer_name="", customer_email="",
                   note=(note or "")[:200], reference=(reference or "")[:120],
                   idempotency_key=idempotency_key or None,
                   upi_id_snapshot=settings.upi_id, payee_name_snapshot=settings.payee_name or user.name,
-                  expires_at=utcnow() + timedelta(minutes=settings.order_expiry_minutes or 15))
+                  app_account_id=app_account_id, source=source or "",
+                  expires_at=utcnow() + timedelta(minutes=expiry_minutes or settings.order_expiry_minutes or 15))
     db.add(order); db.commit(); db.refresh(order)
     return order
 
@@ -706,8 +759,11 @@ def api_create_order(data: CreateOrderIn, request: Request, db=Depends(get_db)):
     rate_limit(request, "create-order", 60, 60)
     user = user_from_api_key(request, db)
     idem = request.headers.get("idempotency-key") or data.idempotency_key or None
+    account = db.query(AppAccount).filter_by(user_id=user.id).first()
     order = create_order_for_user(db, user, data.amount, data.customer_name, data.customer_email,
-                                  data.redirect_url, data.webhook_url, data.note, data.reference, idem)
+                                  data.redirect_url, data.webhook_url, data.note, data.reference, idem,
+                                  source="api",
+                                  app_account_id=account.id if account else None)
     return order_public(order, request)
 
 class TestOrderIn(BaseModel):
@@ -809,6 +865,166 @@ def audit_list(user=Depends(current_user), db=Depends(get_db)):
     rows = db.query(AuditLog).filter_by(user_id=user.id).order_by(AuditLog.id.desc()).limit(50).all()
     return {"logs": [{"action": r.action, "detail": r.detail, "created_at": iso(r.created_at)} for r in rows]}
 
+
+# ---------- app-only flow (Android app controls everything) ----------
+def _sha256_hex(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+class AppRegisterIn(BaseModel):
+    app_id: str
+    app_secret: str
+    api_key: str
+    upi_id: str = ""
+    payee_name: str = ""
+
+class AppPayLinkIn(BaseModel):
+    amount: float
+    title: str = ""
+    customer_name: str = ""
+    reference: str = ""
+    upi_id: str = ""
+    payee_name: str = ""
+    expiry_minutes: int = 15
+
+class AppMarkSuccessIn(BaseModel):
+    source: str = "SMS"
+    reference: str = ""   # masked reference only, never message body
+
+def _sync_app_api_key_row(db, account, raw_api_key):
+    """Keep the existing api_keys table in sync so POST /api/create-order
+    with X-Api-Key works for other websites. Hashes only."""
+    key_hash = _sha256_hex(raw_api_key)
+    for k in db.query(ApiKey).filter_by(user_id=account.user_id).all():
+        if k.key_hash != key_hash and not k.revoked_at:
+            k.revoked_at = utcnow()
+    if not db.query(ApiKey).filter_by(key_hash=key_hash).first():
+        db.add(ApiKey(user_id=account.user_id, name="App API key",
+                      key_hash=key_hash, key_prefix=raw_api_key[:16]))
+
+def _apply_app_upi(db, account, upi_id, payee_name):
+    upi = (upi_id or "").strip()
+    if upi and not re.fullmatch(r"[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}", upi):
+        raise HTTPException(422, "Invalid UPI ID (example: name@okhdfcbank)")
+    if upi:
+        account.upi_id = upi
+        settings = get_settings(db, account.user_id)
+        settings.upi_id = upi
+        if (payee_name or "").strip():
+            settings.payee_name = payee_name.strip()[:120]
+    if (payee_name or "").strip():
+        account.payee_name = payee_name.strip()[:120]
+
+@app.post("/api/app/register")
+def app_register(data: AppRegisterIn, request: Request, db=Depends(get_db)):
+    """App auto-registers itself. No website account, no Gmail, no password.
+    Re-registering with the same app_id + secret updates UPI/API key hash
+    (this is also how API key regeneration works)."""
+    rate_limit(request, "app-register", 30, 3600)
+    app_id = data.app_id.strip()
+    if not re.fullmatch(r"app_[A-Za-z0-9_-]{16,80}", app_id):
+        raise HTTPException(422, "Invalid app id")
+    if len(data.app_secret) < 32:
+        raise HTTPException(422, "App secret too short")
+    if len(data.api_key.strip()) < 20:
+        raise HTTPException(422, "API key too short")
+    secret_hash = _sha256_hex(data.app_secret)
+    api_key_hash = _sha256_hex(data.api_key.strip())
+    account = db.get(AppAccount, app_id)
+    if account:
+        if not hmac.compare_digest(account.secret_hash, secret_hash):
+            raise HTTPException(403, "App secret does not match this app id")
+    else:
+        clash = db.query(AppAccount).filter_by(api_key_hash=api_key_hash).first()
+        if clash:
+            raise HTTPException(409, "API key already used by another app")
+        suffix = _sha256_hex(app_id)[:20]
+        user = User(name=(data.payee_name or "Kalam Pay App")[:120],
+                    username=f"app_{suffix}", email=f"app_{suffix}@app.local",
+                    password_hash=hash_password(secrets.token_urlsafe(32)))
+        db.add(user); db.flush()
+        account = AppAccount(id=app_id, user_id=user.id, secret_hash=secret_hash,
+                             api_key_hash=api_key_hash)
+        db.add(account); db.flush()
+        get_settings(db, user.id)
+    clash = db.query(AppAccount).filter(AppAccount.api_key_hash == api_key_hash,
+                                        AppAccount.id != app_id).first()
+    if clash:
+        raise HTTPException(409, "API key already used by another app")
+    account.api_key_hash = api_key_hash
+    account.last_seen_at = utcnow()
+    _apply_app_upi(db, account, data.upi_id, data.payee_name)
+    _sync_app_api_key_row(db, account, data.api_key.strip())
+    audit(db, account.user_id, "app.registered", app_id[:40])
+    db.commit()
+    return {"ok": True, "app_id": app_id, "mode": "app-only-payment-page"}
+
+def app_from_secret(request, db):
+    app_id = request.headers.get("x-app-id", "").strip()
+    secret = request.headers.get("x-app-secret", "")
+    account = db.get(AppAccount, app_id) if app_id else None
+    if not account or not secret or not hmac.compare_digest(
+            account.secret_hash, _sha256_hex(secret)):
+        raise HTTPException(401, "Invalid app credentials")
+    account.last_seen_at = utcnow(); db.commit()
+    return account
+
+@app.post("/api/app/pay-links")
+def app_create_pay_link(data: AppPayLinkIn, request: Request, db=Depends(get_db)):
+    """App creates a website payment link. The website only shows the
+    /pay/{id} page; confirmation comes back from the app."""
+    rate_limit(request, "app-pay-links", 60, 60)
+    account = app_from_secret(request, db)
+    if not (5 <= data.expiry_minutes <= 120):
+        raise HTTPException(422, "Expiry must be 5-120 minutes")
+    _apply_app_upi(db, account, data.upi_id, data.payee_name)
+    db.commit()
+    user = db.get(User, account.user_id)
+    order = create_order_for_user(
+        db, user, data.amount, customer_name=data.customer_name,
+        note=data.title, reference=data.reference,
+        source="website", app_account_id=account.id,
+        expiry_minutes=data.expiry_minutes)
+    return order_public(order, request)
+
+@app.get("/api/app/orders/pending")
+def app_pending_orders(request: Request, db=Depends(get_db)):
+    """Pending orders created by other websites via the API key, for the
+    app to import and verify by SMS/notification."""
+    rate_limit(request, "app-pending", 120, 60)
+    account = app_from_secret(request, db)
+    expire_orders(db)
+    rows = (db.query(Order)
+            .filter_by(app_account_id=account.id, source="api", status="PENDING")
+            .order_by(Order.created_at.desc()).limit(50).all())
+    return {"orders": [order_public(o, request, detail=True) for o in rows]}
+
+@app.post("/api/app/orders/{order_id}/mark-success")
+def app_mark_success(order_id: str, data: AppMarkSuccessIn, request: Request,
+                     db=Depends(get_db)):
+    """Only the owning app, after strict SMS/notification exact-amount
+    verification on the phone, may flip its payment page to SUCCESS.
+    A click on the payment page can never do this."""
+    rate_limit(request, "app-mark-success", 120, 60)
+    account = app_from_secret(request, db)
+    order = db.get(Order, order_id)
+    if not order or order.app_account_id != account.id:
+        raise HTTPException(404, "Order not found for this app")
+    if order.status == "SUCCESS":
+        return {"ok": True, "order_id": order.id, "status": "SUCCESS", "already": True}
+    if order.status == "FAILED":
+        raise HTTPException(409, "Order already failed")
+    if utcnow() > order.expires_at + timedelta(minutes=60):
+        raise HTTPException(409, "Order expired too long ago")
+    source = re.sub(r"[^A-Za-z /-]", "", data.source or "SMS")[:40] or "SMS"
+    ref = re.sub(r"[^A-Za-z0-9*._-]", "", data.reference or "")[:40]
+    mark_order_success(db, order, utr="", payer_name="",
+                       source=f"app-{source.lower()}", email_at=None)
+    if ref:
+        order.utr = ref
+    audit(db, account.user_id, "app.payment_confirmed", order.id)
+    db.commit()
+    return {"ok": True, "order_id": order.id, "status": "SUCCESS"}
+
 # ---------- public payment page data ----------
 @app.get("/api/pay/{order_id}")
 def public_pay(order_id: str, request: Request, db=Depends(get_db)):
@@ -822,6 +1038,8 @@ def public_pay(order_id: str, request: Request, db=Depends(get_db)):
             "payee_name": order.payee_name_snapshot, "upi_id": order.upi_id_snapshot,
             "upi_intent": upi_intent(order), "qr_code_url": f"/api/pay/{order.id}/qr.png",
             "expires_at": iso(order.expires_at), "redirect_url": order.redirect_url or "",
+            "note": order.note or "", "title": order.note or "",
+            "server_time": iso(utcnow()),
             "customer_name": order.customer_name}
 
 @app.get("/api/pay/{order_id}/qr.png")
