@@ -18,8 +18,8 @@
    the app) and registers with the server automatically. The server stores
    only SHA-256 hashes. Default server URL is prefilled in the app.
 2. **Website Pay Link** in the app sends amount/title + saved UPI ID/payee
-   name; the server creates an order with a unique exact payable amount
-   (small paise offset) and returns `https://…/pay/{id}` + QR.
+   name; the server creates an order for exactly the amount set
+   (Rs.1 set = Rs.1 paid, no paise offset) and returns `https://…/pay/{id}` + QR.
 3. Customer pays the exact amount. The app's strict SMS/notification
    verification marks the order SUCCESS in the app (celebration + voice)
    and calls `POST /api/app/orders/{id}/mark-success` (app-secret auth,
@@ -47,7 +47,16 @@ curl https://kalam-pay-gateway.onrender.com/api/orders/ORDER_ID \
 
 App-only endpoints (used by the Android app, `X-App-Id` + `X-App-Secret`
 headers): `POST /api/app/register`, `POST /api/app/pay-links`,
-`GET /api/app/orders/pending`, `POST /api/app/orders/{id}/mark-success`.
+`GET /api/app/orders/pending`, `POST /api/app/orders/{id}/mark-success`,
+`POST/GET /api/app/customize` (brand name, logo, theme colour and success
+message for the payment page — set only from the app; logo max 300 KB
+PNG/JPG/WebP, served at `GET /api/app/logo/{app_id}`).
+
+API base URL: `https://kalam-pay-gateway.onrender.com` — create order
+`POST /api/create-order`, status `GET /api/orders/{order_id}`, both with
+the app's API key in the `X-Api-Key` header. Amount set is the exact
+amount paid (Rs.1 = Rs.1.00, no paise offset); `payable_amount` always
+equals `amount`.
 
 ## Deploy on Render
 

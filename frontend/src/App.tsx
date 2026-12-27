@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 
 /**
- * Kalam Pay Gateway website = payment page ONLY.
- * Everything else (settings, orders, API, confirmation) is in the Android
- * app. This site has no register, login, dashboard or settings.
- * Customer flow: open link -> scan QR / pay exact amount -> this page
- * flips to big Payment Success after the app verifies and tells the server.
+ * Kalam Pay Gateway website = premium payment page ONLY.
+ * Everything else (settings, orders, API, confirmation, logo/brand
+ * customization) is in the Android app. This site has no register,
+ * login, dashboard or settings. Customer flow: open link -> scan QR /
+ * pay the exact set amount -> this page flips to big Payment Success
+ * after the app verifies and tells the server.
  */
 
 type PayData = {
@@ -21,28 +22,76 @@ type PayData = {
   title?: string
   note?: string
   server_time?: string
+  brand_name?: string
+  theme_color?: string
+  success_message?: string
+  logo_url?: string
 }
 
 function rupees(n: number) {
   return '₹' + n.toFixed(2)
 }
 
-function Landing() {
+function accentOf(data: PayData | null) {
+  const c = (data?.theme_color || '').trim()
+  return /^#[0-9A-Fa-f]{6}$/.test(c) ? c : '#1565D8'
+}
+
+function BrandHeader({ data }: { data: PayData | null }) {
+  const brand = (data?.brand_name || '').trim()
+  const logo = (data?.logo_url || '').trim()
   return (
-    <main className="min-h-screen flex items-center justify-center px-5 py-10">
-      <div className="glass max-w-md w-full p-8 text-center">
-        <div className="text-5xl mb-4">💸</div>
-        <h1 className="text-3xl font-extrabold grad-text">Kalam Pay Gateway</h1>
-        <p className="mt-4 text-indigo-100/90 leading-relaxed">
-          Payment links are created in the Kalam Pay Gateway app.
-          Customers: open the payment link you received to pay.
-        </p>
-        <p className="mt-3 text-sm text-indigo-200/70">
-          Everything — orders, settings, API and payment confirmation —
-          is inside the app. This website only shows the payment page.
-        </p>
+    <div className="flex flex-col items-center">
+      {logo ? (
+        <img src={logo} alt={brand || 'Logo'} className="logo-pop h-20 w-20 rounded-3xl bg-white object-contain p-1.5 shadow-xl" />
+      ) : (
+        <div className="logo-pop flex h-20 w-20 items-center justify-center rounded-3xl text-4xl shadow-xl"
+          style={{ background: `linear-gradient(135deg, ${accentOf(data)}, #7B1FA2 60%, #FFB300)` }}>
+          💸
+        </div>
+      )}
+      <p className="mt-3 text-xs font-extrabold uppercase tracking-[0.22em] text-indigo-200/80">
+        {brand || 'Kalam Pay Gateway'}
+      </p>
+    </div>
+  )
+}
+
+function Shell({ data, children }: { data: PayData | null; children: React.ReactNode }) {
+  const accent = accentOf(data)
+  return (
+    <main className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-8">
+      <div className="orb" style={{ width: 340, height: 340, left: '-90px', top: '-90px', background: accent }} />
+      <div className="orb" style={{ width: 300, height: 300, right: '-80px', top: '8%', background: '#FFB300', animationDelay: '-4s' }} />
+      <div className="orb" style={{ width: 320, height: 320, left: '18%', bottom: '-140px', background: '#0E9F4E', animationDelay: '-8s' }} />
+      <div className="pay-card glass relative w-full max-w-md p-7 text-center sm:p-8"
+        style={{ boxShadow: `0 24px 60px rgba(0,0,0,.45), 0 0 0 1px ${accent}55, 0 0 42px ${accent}33` }}>
+        <div className="pay-card-top" style={{ background: `linear-gradient(90deg, ${accent}, #7B1FA2, #FFB300, #0E9F4E)` }} />
+        {children}
       </div>
     </main>
+  )
+}
+
+function Landing() {
+  return (
+    <Shell data={null}>
+      <BrandHeader data={null} />
+      <h1 className="grad-text mt-2 text-3xl font-extrabold">Kalam Pay Gateway</h1>
+      <p className="mt-4 leading-relaxed text-indigo-100/90">
+        Payment links are created in the Kalam Pay Gateway app.
+        Customers: open the payment link you received to pay.
+      </p>
+      <p className="mt-3 text-sm text-indigo-200/70">
+        Everything — orders, settings, API and payment confirmation —
+        is inside the app. This website only shows the payment page.
+      </p>
+      <div className="mt-6 flex items-center justify-center gap-2 text-xs font-bold text-indigo-200/80">
+        <span className="rounded-full bg-white/10 px-3 py-1">🔒 Secure UPI</span>
+        <span className="rounded-full bg-white/10 px-3 py-1">⚡ Instant confirm</span>
+        <span className="rounded-full bg-white/10 px-3 py-1">📱 App verified</span>
+      </div>
+    </Shell>
   )
 }
 
@@ -77,91 +126,135 @@ function PayPage({ orderId }: { orderId: string }) {
 
   if (error && !data) {
     return (
-      <main className="min-h-screen flex items-center justify-center px-5 py-10">
-        <div className="glass max-w-md w-full p-8 text-center">
-          <div className="text-5xl mb-4">⚠️</div>
-          <h1 className="text-2xl font-extrabold">Kalam Pay Gateway</h1>
-          <p className="mt-3 text-rose-200">{error}</p>
-          <p className="mt-2 text-sm text-indigo-200/70">Please ask for a new payment link.</p>
-        </div>
-      </main>
+      <Shell data={null}>
+        <div className="text-5xl">⚠️</div>
+        <h1 className="mt-3 text-2xl font-extrabold">Kalam Pay Gateway</h1>
+        <p className="mt-3 text-rose-200">{error}</p>
+        <p className="mt-2 text-sm text-indigo-200/70">Please ask for a new payment link.</p>
+      </Shell>
     )
   }
 
   if (!data) {
     return (
-      <main className="min-h-screen flex items-center justify-center px-5 py-10">
-        <div className="glass max-w-md w-full p-8 text-center">
-          <div className="text-5xl mb-4">💸</div>
-          <p className="text-indigo-100">Loading payment…</p>
+      <Shell data={null}>
+        <BrandHeader data={null} />
+        <p className="mt-5 text-indigo-100">Loading payment<span className="wait-dots"><span>.</span><span>.</span><span>.</span></span></p>
+        <div className="mx-auto mt-5 h-2 w-44 overflow-hidden rounded-full bg-white/10">
+          <div className="load-bar h-full w-1/2 rounded-full bg-gradient-to-r from-blue-500 via-purple-500 to-amber-400" />
         </div>
-      </main>
+      </Shell>
     )
   }
 
+  const accent = accentOf(data)
+  const brand = (data.brand_name || '').trim()
   const title = (data.title || data.note || '').trim()
   const expiresMs = new Date(data.expires_at).getTime()
   const remainMs = Math.max(0, expiresMs - (now + serverOffset))
   const mm = Math.floor(remainMs / 60000)
   const ss = Math.floor((remainMs % 60000) / 1000)
   const countdown = `${mm}:${ss.toString().padStart(2, '0')}`
+  const totalWindow = 15 * 60 * 1000
+  const remainPct = Math.max(0, Math.min(100, (remainMs / totalWindow) * 100))
 
   if (data.status === 'SUCCESS') {
     return (
-      <main className="min-h-screen flex items-center justify-center px-5 py-10">
-        <div className="glass max-w-md w-full p-10 text-center">
-          <div className="mx-auto mb-5 flex h-24 w-24 items-center justify-center rounded-full bg-green-500 text-6xl shadow-lg shadow-green-500/50">✓</div>
-          <h1 className="text-4xl font-extrabold text-green-300">Payment Success</h1>
-          <p className="mt-4 text-3xl font-bold">{rupees(data.payable_amount)}</p>
-          <p className="mt-2 text-indigo-100/90">Paid to {data.payee_name || 'Kalam Pay Gateway'}</p>
-          {title && <p className="mt-1 text-sm text-indigo-200/70">{title}</p>}
-          <p className="mt-5 text-sm text-indigo-200/70">You can close this page. Thank you! 🙏</p>
+      <Shell data={data}>
+        <div className="confetti" aria-hidden="true">
+          {Array.from({ length: 26 }).map((_, i) => (
+            <span key={i} style={{
+              left: `${(i * 37) % 100}%`,
+              background: ['#22c55e', '#facc15', '#60a5fa', '#f472b6', accent][i % 5],
+              animationDelay: `${(i % 9) * 0.14}s`,
+              transform: `rotate(${(i * 53) % 360}deg)`,
+            }} />
+          ))}
         </div>
-      </main>
+        <BrandHeader data={data} />
+        <div className="success-ring mx-auto mt-5 flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br from-green-400 to-emerald-600 text-6xl font-black text-white shadow-2xl shadow-green-500/50">
+          ✓
+        </div>
+        <h1 className="mt-5 text-4xl font-extrabold text-green-300">Payment Success</h1>
+        <p className="mt-3 text-4xl font-black tracking-tight">{rupees(data.payable_amount)}</p>
+        <p className="mt-2 text-indigo-100/90">
+          Paid to <b>{brand || data.payee_name || 'Kalam Pay Gateway'}</b>
+        </p>
+        {title && <p className="mt-1 text-sm text-indigo-200/70">{title}</p>}
+        <p className="mx-auto mt-5 max-w-xs rounded-2xl bg-green-400/10 px-4 py-3 text-sm font-semibold text-green-200">
+          {(data.success_message || '').trim() || 'Thank you! Your payment is confirmed. 🙏'}
+        </p>
+        <p className="mt-4 text-xs text-indigo-200/60">You can close this page now.</p>
+      </Shell>
     )
   }
 
   if (data.status === 'EXPIRED' || data.status === 'FAILED' || remainMs <= 0) {
     return (
-      <main className="min-h-screen flex items-center justify-center px-5 py-10">
-        <div className="glass max-w-md w-full p-10 text-center">
-          <div className="text-6xl mb-4">⌛</div>
-          <h1 className="text-3xl font-extrabold text-rose-300">Payment Expired</h1>
-          <p className="mt-3 text-indigo-100/90">This payment link has expired.</p>
-          <p className="mt-2 text-sm text-indigo-200/70">Please ask for a new payment link. Do not pay this QR.</p>
-        </div>
-      </main>
+      <Shell data={data}>
+        <BrandHeader data={data} />
+        <div className="mt-4 text-6xl">⌛</div>
+        <h1 className="mt-3 text-3xl font-extrabold text-rose-300">Payment Expired</h1>
+        <p className="mt-3 text-indigo-100/90">This payment link has expired.</p>
+        <p className="mt-2 text-sm text-indigo-200/70">Please ask for a new payment link. Do not pay this QR.</p>
+      </Shell>
     )
   }
 
   return (
-    <main className="min-h-screen flex items-center justify-center px-5 py-10">
-      <div className="glass max-w-md w-full p-7 text-center">
-        <p className="text-sm font-bold tracking-wide text-indigo-200/80">KALAM PAY GATEWAY</p>
-        <h1 className="mt-1 text-2xl font-extrabold">Scan &amp; Pay</h1>
-        <p className="mt-1 text-indigo-100/90">Pay to <b>{data.payee_name || 'Kalam Pay Gateway'}</b></p>
-        {title && <p className="mt-1 text-sm text-indigo-200/80">{title}</p>}
-
-        <div className="mx-auto mt-5 w-fit rounded-2xl bg-white p-3 shadow-lg">
-          <img src={data.qr_code_url} alt="UPI payment QR code" width={260} height={260} />
-        </div>
-
-        <p className="mt-4 text-sm text-indigo-200/80">Pay exact amount</p>
-        <p className="text-4xl font-extrabold">{rupees(data.payable_amount)}</p>
-        <p className="mt-1 text-sm text-amber-200">Exact amount only — do not change the paise.</p>
-
-        <a href={data.upi_intent} className="btn btn-green mt-5 w-full text-lg">
-          Pay with UPI App
-        </a>
-
-        <p className="mt-5 text-indigo-100">
-          ⏳ Waiting for payment… <b>{countdown}</b>
+    <Shell data={data}>
+      <BrandHeader data={data} />
+      <h1 className="mt-2 text-2xl font-extrabold">Scan &amp; Pay</h1>
+      <p className="mt-1 text-indigo-100/90">
+        Pay to <b>{data.payee_name || brand || 'Kalam Pay Gateway'}</b>
+      </p>
+      {title && (
+        <p className="mx-auto mt-2 w-fit rounded-full bg-white/10 px-3 py-1 text-sm font-semibold text-indigo-100">
+          {title}
         </p>
-        <p className="mt-1 text-xs text-indigo-200/60">
-          After paying, stay on this page — it will show Payment Success automatically.
+      )}
+
+      <div className="qr-frame mx-auto mt-5 w-fit rounded-[1.6rem] bg-white p-3.5 shadow-2xl"
+        style={{ boxShadow: `0 18px 40px rgba(0,0,0,.4), 0 0 0 3px ${accent}` }}>
+        <img src={data.qr_code_url} alt="UPI payment QR code" width={260} height={260} className="rounded-xl" />
+      </div>
+      <p className="mt-3 text-xs font-semibold text-indigo-200/70">
+        Scan with GPay · PhonePe · Paytm · any UPI app
+      </p>
+
+      <p className="mt-4 text-sm font-semibold text-indigo-200/80">Amount to pay</p>
+      <p className="text-5xl font-black tracking-tight" style={{ color: accent === '#1565D8' ? '#fff' : accent }}>
+        {rupees(data.payable_amount)}
+      </p>
+      <p className="mt-1 text-sm font-semibold text-amber-200">Pay this exact amount only.</p>
+
+      <a href={data.upi_intent}
+        className="btn mt-5 w-full text-lg text-white"
+        style={{ background: `linear-gradient(120deg, ${accent}, #0E9F4E)`, boxShadow: `0 14px 30px ${accent}66` }}>
+        ⚡ Pay with UPI App
+      </a>
+
+      <div className="mt-6">
+        <div className="flex items-center justify-between text-sm">
+          <span className="font-semibold text-indigo-100">
+            ⏳ Waiting for payment<span className="wait-dots"><span>.</span><span>.</span><span>.</span></span>
+          </span>
+          <b className={remainMs < 60000 ? 'text-rose-300' : 'text-amber-200'}>{countdown}</b>
+        </div>
+        <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/10">
+          <div className="h-full rounded-full transition-all duration-1000"
+            style={{ width: `${remainPct}%`, background: `linear-gradient(90deg, ${accent}, #FFB300)` }} />
+        </div>
+        <p className="mt-2 text-xs text-indigo-200/60">
+          After paying, stay on this page — Payment Success will show automatically.
         </p>
       </div>
-    </main>
+
+      <div className="mt-5 flex items-center justify-center gap-2 text-[11px] font-bold text-indigo-200/70">
+        <span className="rounded-full bg-white/10 px-2.5 py-1">🔒 Direct to UPI</span>
+        <span className="rounded-full bg-white/10 px-2.5 py-1">✅ Auto confirmation</span>
+      </div>
+    </Shell>
   )
 }
 

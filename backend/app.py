@@ -120,6 +120,12 @@ class AppAccount(Base):
     api_key_hash = Column(String(80), unique=True, nullable=False, index=True)
     upi_id = Column(String(120), default="")
     payee_name = Column(String(120), default="")
+    # Payment-page customization, set only from the app (additive).
+    brand_name = Column(String(120), default="")
+    theme_color = Column(String(20), default="")       # #RRGGBB or ""
+    success_message = Column(String(200), default="")
+    logo_mime = Column(String(40), default="")
+    logo_b64 = Column(Text, default="")                 # small logo, base64
     created_at = Column(DateTime, default=utcnow)
     last_seen_at = Column(DateTime, default=utcnow)
 
@@ -179,6 +185,17 @@ def _additive_migrations():
                 conn.execute(text("ALTER TABLE orders ADD COLUMN app_account_id VARCHAR(100)"))
             if "source" not in cols:
                 conn.execute(text("ALTER TABLE orders ADD COLUMN source VARCHAR(20) DEFAULT ''"))
+    if "app_accounts" in insp.get_table_names():
+        cols = {c["name"] for c in insp.get_columns("app_accounts")}
+        with engine.begin() as conn:
+            for col, ddl in (
+                    ("brand_name", "VARCHAR(120) DEFAULT ''"),
+                    ("theme_color", "VARCHAR(20) DEFAULT ''"),
+                    ("success_message", "VARCHAR(200) DEFAULT ''"),
+                    ("logo_mime", "VARCHAR(40) DEFAULT ''"),
+                    ("logo_b64", "TEXT DEFAULT ''")):
+                if col not in cols:
+                    conn.execute(text(f"ALTER TABLE app_accounts ADD COLUMN {col} {ddl}"))
 
 _additive_migrations()
 
@@ -727,16 +744,9 @@ def create_order_for_user(db, user, amount, customer_name="", customer_email="",
         existing = db.query(Order).filter_by(user_id=user.id, idempotency_key=idempotency_key).first()
         if existing: return existing
     amount_paise = parse_amount_paise(amount)
-    grace_cutoff = utcnow() - timedelta(minutes=60)
-    used = {o.payable_paise for o in db.query(Order).filter(
-        Order.user_id == user.id,
-        ((Order.status == "PENDING") | ((Order.status == "EXPIRED") & (Order.expires_at >= grace_cutoff)))).all()}
-    payable = None
-    for offset in range(1, 100):
-        if amount_paise + offset not in used:
-            payable = amount_paise + offset; break
-    if payable is None:
-        raise HTTPException(409, "Too many pending orders for this amount. Wait for some to expire.")
+    # Kalam's rule: the amount set is the exact amount paid.
+    # Rs.1 set means Rs.1 only - no paise offset is ever added.
+    payable = amount_paise
     order = Order(id="ord_" + secrets.token_urlsafe(18), user_id=user.id,
                   amount_paise=amount_paise, payable_paise=payable, status="PENDING",
                   customer_name=(customer_name or "")[:120], customer_email=(customer_email or "")[:200],
@@ -851,7 +861,7 @@ def list_webhooks(user=Depends(current_user), db=Depends(get_db)):
 def test_webhook(user=Depends(current_user), db=Depends(get_db)):
     s = get_settings(db, user.id)
     if not s.webhook_url: raise HTTPException(422, "Set a webhook URL first")
-    fake = Order(id="ord_test", user_id=user.id, amount_paise=1000, payable_paise=1001,
+    fake = Order(id="ord_test", user_id=user.id, amount_paise=1000, payable_paise=1000,
                  status="SUCCESS", expires_at=utcnow() + timedelta(minutes=15))
     delivery = enqueue_webhook(db, fake, "payment.success")
     db.commit()
@@ -968,6 +978,91 @@ def app_from_secret(request, db):
     account.last_seen_at = utcnow(); db.commit()
     return account
 
+class AppCustomizeIn(BaseModel):
+    brand_name: str = ""
+    theme_color: str = ""          # #RRGGBB or "" for default premium look
+    success_message: str = ""
+    logo_base64: str = ""          # "" = keep current logo
+    logo_mime: str = ""
+    remove_logo: bool = False
+
+_LOGO_MAX_BYTES = 300 * 1024
+_LOGO_MAGIC = {
+    "image/png": [b"\x89PNG\r\n\x1a\n"],
+    "image/jpeg": [b"\xff\xd8\xff"],
+    "image/webp": [b"RIFF"],  # + WEBP at offset 8, checked below
+}
+
+def _validate_logo(logo_b64, logo_mime):
+    """Return (canonical_b64, mime) or raise 422. Size + type + magic."""
+    mime = (logo_mime or "").strip().lower()
+    if mime not in _LOGO_MAGIC:
+        raise HTTPException(422, "Logo must be PNG, JPG or WebP")
+    raw_b64 = (logo_b64 or "").strip()
+    if raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[-1]
+    if len(raw_b64) > (_LOGO_MAX_BYTES * 4 // 3 + 1024):
+        raise HTTPException(422, "Logo is too big (max 300 KB)")
+    try:
+        data = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(422, "Logo image data is invalid")
+    if not data or len(data) > _LOGO_MAX_BYTES:
+        raise HTTPException(422, "Logo is too big (max 300 KB)")
+    if not any(data.startswith(m) for m in _LOGO_MAGIC[mime]):
+        raise HTTPException(422, "Logo file type does not match the image")
+    if mime == "image/webp" and data[8:12] != b"WEBP":
+        raise HTTPException(422, "Logo file type does not match the image")
+    return base64.b64encode(data).decode(), mime
+
+def _customize_public(account):
+    return {"brand_name": account.brand_name or "",
+            "theme_color": account.theme_color or "",
+            "success_message": account.success_message or "",
+            "has_logo": bool(account.logo_b64),
+            "logo_url": f"/api/app/logo/{account.id}" if account.logo_b64 else ""}
+
+@app.post("/api/app/customize")
+def app_customize(data: AppCustomizeIn, request: Request, db=Depends(get_db)):
+    """Payment-page customization, set only from the app: brand/shop name,
+    logo, theme colour and success message shown on his /pay pages."""
+    rate_limit(request, "app-customize", 60, 3600)
+    account = app_from_secret(request, db)
+    brand = re.sub(r"\s+", " ", (data.brand_name or "")).strip()[:120]
+    message = re.sub(r"\s+", " ", (data.success_message or "")).strip()[:200]
+    color = (data.theme_color or "").strip()
+    if color and not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+        raise HTTPException(422, "Theme colour must look like #1565D8")
+    account.brand_name = brand
+    account.success_message = message
+    account.theme_color = color.upper() if color else ""
+    if data.remove_logo:
+        account.logo_b64 = ""; account.logo_mime = ""
+    elif (data.logo_base64 or "").strip():
+        account.logo_b64, account.logo_mime = _validate_logo(
+            data.logo_base64, data.logo_mime)
+    audit(db, account.user_id, "app.customize", brand[:60])
+    db.commit()
+    return {"ok": True, **_customize_public(account)}
+
+@app.get("/api/app/customize")
+def app_customize_get(request: Request, db=Depends(get_db)):
+    account = app_from_secret(request, db)
+    return {"ok": True, **_customize_public(account)}
+
+@app.get("/api/app/logo/{app_id}")
+def app_logo(app_id: str, db=Depends(get_db)):
+    """Public logo image for the payment page (app id is unguessable)."""
+    account = db.get(AppAccount, app_id)
+    if not account or not account.logo_b64:
+        raise HTTPException(404, "No logo")
+    try:
+        data = base64.b64decode(account.logo_b64)
+    except Exception:
+        raise HTTPException(404, "No logo")
+    return Response(data, media_type=account.logo_mime or "image/png",
+                    headers={"Cache-Control": "public, max-age=300"})
+
 @app.post("/api/app/pay-links")
 def app_create_pay_link(data: AppPayLinkIn, request: Request, db=Depends(get_db)):
     """App creates a website payment link. The website only shows the
@@ -1032,7 +1127,15 @@ def public_pay(order_id: str, request: Request, db=Depends(get_db)):
     expire_orders(db)
     order = db.get(Order, order_id)
     if not order: raise HTTPException(404, "Payment not found")
+    account = db.get(AppAccount, order.app_account_id) if order.app_account_id else None
+    brand = _customize_public(account) if account else {
+        "brand_name": "", "theme_color": "", "success_message": "",
+        "has_logo": False, "logo_url": ""}
     return {"order_id": order.id, "status": order.status,
+            "brand_name": brand["brand_name"],
+            "theme_color": brand["theme_color"],
+            "success_message": brand["success_message"],
+            "logo_url": brand["logo_url"],
             "amount": float(paise_to_str(order.amount_paise)),
             "payable_amount": float(paise_to_str(order.payable_paise)),
             "payee_name": order.payee_name_snapshot, "upi_id": order.upi_id_snapshot,

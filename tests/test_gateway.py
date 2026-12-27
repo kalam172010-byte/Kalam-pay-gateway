@@ -81,11 +81,16 @@ def test_app_register_validation():
         "api_key": "y" * 30}).status_code == 422
 
 # ---- website pay link + pay page ----
-def test_pay_link_unique_exact_amount_and_page_data():
+def test_pay_link_exact_set_amount_no_paise_offset():
     app = make_app()
+    # Kalam's rule: amount set is the exact amount paid (1 -> 1.00, 2 -> 2.00)
+    for amt in (1, 2, 499):
+        o = create_link(app, amt)
+        assert o["amount"] == amt and o["payable_amount"] == amt
+        assert f"am={amt}.00" in o["upi_intent"]
     o1 = create_link(app, 100)
     o2 = create_link(app, 100)
-    assert o1["payable_amount"] != o2["payable_amount"]
+    assert o1["payable_amount"] == o2["payable_amount"] == 100
     assert o1["amount"] == 100 and o1["status"] == "PENDING"
     assert "/pay/" in o1["payment_url"] and o1["upi_intent"].startswith("upi://pay?")
     page = client.get(f"/api/pay/{o1['order_id']}")
@@ -166,6 +171,7 @@ def test_api_key_order_poll_and_confirm():
     assert r.status_code == 200, r.text
     o = r.json()
     assert o["status"] == "PENDING" and "/pay/" in o["payment_url"]
+    assert o["amount"] == 75 and o["payable_amount"] == 75  # no paise offset
     # App polls and sees the API order
     pending = client.get("/api/app/orders/pending", headers=app["headers"]).json()["orders"]
     assert [p["order_id"] for p in pending] == [o["order_id"]]
@@ -247,3 +253,69 @@ def test_email_parser_still_conservative():
     assert p == {"amount_paise": 10001, "utr": "123456789012", "payer_name": "Ravi Kumar"}
     assert gw.parse_payment_email("Debited", "₹100.00 debited. You paid to Shop.") is None
     assert gw.parse_payment_email("Hello", "Your OTP is 123456") is None
+
+# ---- payment-page customization from the app ----
+# 1x1 transparent PNG
+_PNG_1PX = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+            "Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+
+def test_customize_brand_colour_message_logo_on_pay_page():
+    app = make_app()
+    # No auth -> rejected
+    assert client.post("/api/app/customize", json={
+        "brand_name": "Kamaraj"}).status_code == 401
+    r = client.post("/api/app/customize", headers=app["headers"], json={
+        "brand_name": "Kamaraj Blue Metal", "theme_color": "#0e9f4e",
+        "success_message": "Nandri! Payment received.",
+        "logo_base64": _PNG_1PX, "logo_mime": "image/png"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["brand_name"] == "Kamaraj Blue Metal"
+    assert body["theme_color"] == "#0E9F4E" and body["has_logo"] is True
+    assert body["logo_url"].startswith("/api/app/logo/")
+    # Pay page data carries the customization; amount still exact
+    o = create_link(app, 1)
+    assert o["payable_amount"] == 1 and "am=1.00" in o["upi_intent"]
+    page = client.get(f"/api/pay/{o['order_id']}").json()
+    assert page["brand_name"] == "Kamaraj Blue Metal"
+    assert page["theme_color"] == "#0E9F4E"
+    assert page["success_message"] == "Nandri! Payment received."
+    assert page["logo_url"] == body["logo_url"]
+    logo = client.get(body["logo_url"])
+    assert logo.status_code == 200
+    assert logo.headers["content-type"].startswith("image/png")
+    assert logo.content.startswith(b"\x89PNG")
+    # GET customize reflects it; remove logo keeps brand/colour
+    got = client.get("/api/app/customize", headers=app["headers"]).json()
+    assert got["has_logo"] is True
+    r = client.post("/api/app/customize", headers=app["headers"], json={
+        "brand_name": "Kamaraj Blue Metal", "theme_color": "#0E9F4E",
+        "success_message": "Nandri! Payment received.", "remove_logo": True})
+    assert r.json()["has_logo"] is False and r.json()["logo_url"] == ""
+    assert client.get(body["logo_url"]).status_code == 404
+
+def test_customize_validation():
+    app = make_app()
+    h = app["headers"]
+    # Bad colour
+    assert client.post("/api/app/customize", headers=h, json={
+        "theme_color": "green"}).status_code == 422
+    assert client.post("/api/app/customize", headers=h, json={
+        "theme_color": "#12345"}).status_code == 422
+    # Logo: wrong type, mismatched magic, invalid base64, oversize
+    assert client.post("/api/app/customize", headers=h, json={
+        "logo_base64": _PNG_1PX, "logo_mime": "image/gif"}).status_code == 422
+    assert client.post("/api/app/customize", headers=h, json={
+        "logo_base64": _PNG_1PX, "logo_mime": "image/jpeg"}).status_code == 422
+    assert client.post("/api/app/customize", headers=h, json={
+        "logo_base64": "!!!not-base64!!!",
+        "logo_mime": "image/png"}).status_code == 422
+    import base64 as _b64
+    big = _b64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * (301 * 1024)).decode()
+    assert client.post("/api/app/customize", headers=h, json={
+        "logo_base64": big, "logo_mime": "image/png"}).status_code == 422
+    # Defaults: no customization -> empty brand fields on pay page
+    o = create_link(app, 2)
+    page = client.get(f"/api/pay/{o['order_id']}").json()
+    assert page["brand_name"] == "" and page["logo_url"] == ""
+    assert o["payable_amount"] == 2
