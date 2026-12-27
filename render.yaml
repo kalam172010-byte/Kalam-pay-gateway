@@ -1,0 +1,42 @@
+databases:
+  - name: kalam-pay-db
+    plan: free
+services:
+  - type: web
+    name: kalam-pay-gateway
+    runtime: docker
+    plan: free
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: kalam-pay-db
+          property: connectionString
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: EMBEDDED_WORKER
+        value: "1"
+  - type: worker
+    name: kalam-pay-worker
+    runtime: docker
+    plan: starter
+    dockerCommand: sh -c "cd backend && python worker.py"
+    envVars:
+      - key: SECRET_KEY
+        fromService:
+          name: kalam-pay-gateway
+          type: web
+          envVarKey: SECRET_KEY
+      - key: DATABASE_URL
+        fromDatabase:
+          name: kalam-pay-db
+          property: connectionString
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: EMBEDDED_WORKER
+        value: "0"
