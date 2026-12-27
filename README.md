@@ -81,23 +81,21 @@ ensures only one of them polls at a time).
 1. Push this folder to a **new** GitHub repository (do not reuse the Telegram
    bot repo). Never commit `.env` or real secrets.
 2. Render Dashboard → **New → Blueprint** → select the repository.
-   `render.yaml` creates:
-   - `kalam-pay-gateway` (web, Docker, free plan)
-   - `kalam-pay-worker` (worker, Docker, starter plan)
-   - `kalam-pay-db` (PostgreSQL)
-   `SECRET_KEY` is generated on the web service and shared to the worker;
-   `DATABASE_URL` comes from the database. **Both services must share the
-   same `SECRET_KEY` and `DATABASE_URL`** — the blueprint wires this for you.
+   `render.yaml` creates (free start, no paid worker):
+   - `kalam-pay-gateway` (web, Docker, free plan, embedded verification worker)
+   - `kalam-pay-db` (PostgreSQL, free plan)
+   `SECRET_KEY` is generated on the web service; `DATABASE_URL` comes from
+   the database — the blueprint wires this for you.
 3. When prompted, set:
    - `PUBLIC_BASE_URL` = your web URL, e.g. `https://kalam-pay-gateway.onrender.com`
-     (set it on **both** web and worker; update it if you add a custom domain)
+     (update it if you add a custom domain)
    - `ADMIN_EMAIL` / `ADMIN_PASSWORD` = your super-admin login (web service)
 4. Deploy. Open the web URL, register your account, and log in as admin with
    `ADMIN_EMAIL` to check the Admin page.
 5. **24/7 note:** free web services sleep when idle, so Gmail verification
-   pauses while asleep. For real use, keep the worker on an always-on plan
-   (starter or above) or upgrade the web service. The embedded fallback means
-   a single always-on web service also works without the worker.
+   pauses while asleep (the payment page still wakes it when a customer
+   opens a pay link). For real 24/7 use, upgrade the web service to an
+   always-on paid plan later.
 
 ## User setup (each registered user)
 
