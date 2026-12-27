@@ -106,7 +106,7 @@ function PayPage({ orderId }: { orderId: string }) {
     let haveData = false
     const load = async () => {
       try {
-        const r = await fetch(`/api/pay/${encodeURIComponent(orderId)}`)
+        const r = await fetch(`/api/pay/${encodeURIComponent(orderId)}`, { cache: 'no-store' })
         if (!r.ok) throw new Error(r.status === 404 ? 'Payment link not found' : 'Could not load payment')
         const j = (await r.json()) as PayData
         if (!alive) return

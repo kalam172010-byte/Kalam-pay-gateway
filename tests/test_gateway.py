@@ -158,9 +158,14 @@ def test_mark_success_expired_grace():
     order = db.get(gw.Order, o2["order_id"])
     order.expires_at = gw.utcnow() - timedelta(minutes=90)
     order.status = "EXPIRED"; db.commit(); db.close()
+    # Even long after expiry, a phone-verified payment is real money:
+    # late sync (server sleep / offline retry) must still flip the page.
     r = client.post(f"/api/app/orders/{o2['order_id']}/mark-success",
                     headers=app["headers"], json={"source": "SMS"})
-    assert r.status_code == 409
+    assert r.status_code == 200 and r.json()["status"] == "SUCCESS"
+    pay = client.get(f"/api/pay/{o2['order_id']}")
+    assert pay.json()["status"] == "SUCCESS"
+    assert "no-store" in pay.headers.get("cache-control", "")
 
 # ---- API system for other websites ----
 def test_api_key_order_poll_and_confirm():

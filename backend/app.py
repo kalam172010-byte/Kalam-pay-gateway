@@ -1108,8 +1108,9 @@ def app_mark_success(order_id: str, data: AppMarkSuccessIn, request: Request,
         return {"ok": True, "order_id": order.id, "status": "SUCCESS", "already": True}
     if order.status == "FAILED":
         raise HTTPException(409, "Order already failed")
-    if utcnow() > order.expires_at + timedelta(minutes=60):
-        raise HTTPException(409, "Order expired too long ago")
+    # A payment the app verified by SMS/notification is real money even if
+    # the sync arrives late (Render sleep, phone offline, retry queue):
+    # never reject it for expiry, or the customer page stays stuck.
     source = re.sub(r"[^A-Za-z /-]", "", data.source or "SMS")[:40] or "SMS"
     ref = re.sub(r"[^A-Za-z0-9*._-]", "", data.reference or "")[:40]
     mark_order_success(db, order, utr="", payer_name="",
@@ -1131,7 +1132,7 @@ def public_pay(order_id: str, request: Request, db=Depends(get_db)):
     brand = _customize_public(account) if account else {
         "brand_name": "", "theme_color": "", "success_message": "",
         "has_logo": False, "logo_url": ""}
-    return {"order_id": order.id, "status": order.status,
+    return JSONResponse({"order_id": order.id, "status": order.status,
             "brand_name": brand["brand_name"],
             "theme_color": brand["theme_color"],
             "success_message": brand["success_message"],
@@ -1143,7 +1144,8 @@ def public_pay(order_id: str, request: Request, db=Depends(get_db)):
             "expires_at": iso(order.expires_at), "redirect_url": order.redirect_url or "",
             "note": order.note or "", "title": order.note or "",
             "server_time": iso(utcnow()),
-            "customer_name": order.customer_name}
+            "customer_name": order.customer_name},
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
 @app.get("/api/pay/{order_id}/qr.png")
 def public_qr(order_id: str, db=Depends(get_db)):
