@@ -324,3 +324,38 @@ def test_customize_validation():
     page = client.get(f"/api/pay/{o['order_id']}").json()
     assert page["brand_name"] == "" and page["logo_url"] == ""
     assert o["payable_amount"] == 2
+
+
+def test_identity_repair_and_ownership_repair():
+    app = make_app()
+    o = create_link(app, 1)
+    # API key alone must NOT rotate the secret (key is shared with sites).
+    r = client.post("/api/app/register", json={
+        "app_id": app["app_id"], "app_secret": secrets.token_urlsafe(48),
+        "api_key": app["api_key"]})
+    assert r.status_code == 403
+    # Same secret + API key under a new app id adopts existing account.
+    new_id = "app_" + secrets.token_urlsafe(24)
+    r = client.post("/api/app/register", json={
+        "app_id": new_id, "app_secret": app["secret"], "api_key": app["api_key"]})
+    assert r.status_code == 200 and r.json()["app_id"] == app["app_id"]
+    # Stale app link, same user: mark repairs ownership and flips page.
+    db = gw.SessionLocal()
+    order = db.get(gw.Order, o["order_id"]); order.app_account_id = None
+    db.commit(); db.close()
+    r = client.post(f"/api/app/orders/{o['order_id']}/mark-success",
+                    headers=app["headers"], json={"source": "SMS"})
+    assert r.status_code == 200 and r.json()["status"] == "SUCCESS"
+    # FAILED order + phone-verified payment still flips page.
+    o3 = create_link(app, 3)
+    db = gw.SessionLocal()
+    order = db.get(gw.Order, o3["order_id"]); order.status = "FAILED"
+    db.commit(); db.close()
+    r = client.post(f"/api/app/orders/{o3['order_id']}/mark-success",
+                    headers=app["headers"], json={"source": "Notification"})
+    assert r.status_code == 200
+    assert client.get(f"/api/pay/{o3['order_id']}").json()["status"] == "SUCCESS"
+    # Expire never overwrites SUCCESS.
+    gw.expire_orders(gw.SessionLocal())
+    assert client.get(f"/api/pay/{o3['order_id']}").json()["status"] == "SUCCESS"
+    assert client.get("/api/health").json()["version"] == "2.4"

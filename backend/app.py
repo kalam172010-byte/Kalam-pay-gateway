@@ -277,8 +277,13 @@ def settings_public(s):
 # ---------- rate limiting (in-memory, per instance) ----------
 _hits = {}
 def rate_limit(request, bucket, limit, window=60):
-    ip = request.client.host if request.client else "unknown"
-    key = (bucket, ip); now = time.time()
+    # Behind Render's proxy request.client.host may be the proxy for
+    # everyone; prefer the first X-Forwarded-For hop + app id so one
+    # customer's polling cannot starve another's mark-success.
+    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    ip = fwd or (request.client.host if request.client else "unknown")
+    subject = request.headers.get("x-app-id", "") or ip
+    key = (bucket, subject); now = time.time()
     lst = [t for t in _hits.get(key, []) if now - t < window]
     if len(lst) >= limit: raise HTTPException(429, "Too many requests, please wait")
     lst.append(now); _hits[key] = lst
@@ -371,10 +376,18 @@ def enqueue_webhook(db, order, event):
 
 def mark_order_success(db, order, utr="", payer_name="", source="gmail", email_at=None):
     if order.status == "SUCCESS": return False
-    order.status = "SUCCESS"; order.paid_at = utcnow(); order.utr = utr or order.utr
-    order.payer_name = payer_name or order.payer_name; order.verification_source = source
-    order.matched_email_at = email_at
-    db.flush()
+    updated = (db.query(Order)
+               .filter(Order.id == order.id, Order.status != "SUCCESS")
+               .update({"status": "SUCCESS", "paid_at": utcnow(),
+                        "utr": utr or order.utr or "",
+                        "payer_name": payer_name or order.payer_name or "",
+                        "verification_source": source,
+                        "matched_email_at": email_at},
+                       synchronize_session=False))
+    if not updated:
+        db.expire_all(); return False
+    db.expire_all()
+    order = db.get(Order, order.id)
     enqueue_webhook(db, order, "payment.success")
     return True
 
@@ -409,9 +422,21 @@ def process_parsed_email(db, user_id, parsed, dedupe_key, email_at=None):
     return result
 
 def expire_orders(db):
+    """Expire PENDING orders atomically: the status guard in the UPDATE
+    means a concurrent mark-success can never be overwritten back to
+    EXPIRED (that race stranded paid pages on Payment Expired)."""
     now = utcnow(); count = 0
-    for o in db.query(Order).filter(Order.status == "PENDING", Order.expires_at < now).all():
-        o.status = "EXPIRED"; db.flush(); enqueue_webhook(db, o, "payment.expired"); count += 1
+    ids = [row[0] for row in db.query(Order.id).filter(
+        Order.status == "PENDING", Order.expires_at < now).all()]
+    for oid in ids:
+        updated = (db.query(Order)
+                   .filter(Order.id == oid, Order.status == "PENDING")
+                   .update({"status": "EXPIRED"}, synchronize_session=False))
+        if updated:
+            db.expire_all()
+            o = db.get(Order, oid)
+            if o and o.status == "EXPIRED":
+                enqueue_webhook(db, o, "payment.expired"); count += 1
     if count: db.commit()
     return count
 
@@ -548,7 +573,15 @@ async def security_headers(request, call_next):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api/") else resp.headers.get("Cache-Control", "public")
+    path = request.url.path
+    if path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    elif path.startswith("/assets/"):
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    else:
+        # index.html must never be heuristically cached, or phones keep
+        # running an old payment-page bundle after a deploy.
+        resp.headers["Cache-Control"] = "no-cache"
     return resp
 
 LEGACY_BLOCKED_PREFIXES = ("/api/auth/", "/api/settings", "/api/api-keys",
@@ -583,7 +616,7 @@ def startup():
         threading.Thread(target=worker_loop, daemon=True).start()
 
 @app.get("/api/health")
-def health(): return {"ok": True, "app": APP_NAME, "mode": "app-only-payment-page"}
+def health(): return {"ok": True, "app": APP_NAME, "mode": "app-only-payment-page", "version": "2.4"}
 
 class RegisterIn(BaseModel):
     name: str; username: str; email: str; password: str; accept_terms: bool = False
@@ -937,6 +970,9 @@ def app_register(data: AppRegisterIn, request: Request, db=Depends(get_db)):
         raise HTTPException(422, "App secret too short")
     if len(data.api_key.strip()) < 20:
         raise HTTPException(422, "API key too short")
+    if (data.upi_id or "").strip() and not re.fullmatch(
+            r"[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}", data.upi_id.strip()):
+        raise HTTPException(422, "Invalid UPI ID (example: name@okhdfcbank)")
     secret_hash = _sha256_hex(data.app_secret)
     api_key_hash = _sha256_hex(data.api_key.strip())
     account = db.get(AppAccount, app_id)
@@ -946,7 +982,15 @@ def app_register(data: AppRegisterIn, request: Request, db=Depends(get_db)):
     else:
         clash = db.query(AppAccount).filter_by(api_key_hash=api_key_hash).first()
         if clash:
-            raise HTTPException(409, "API key already used by another app")
+            # Same secret + API key, new app id (partial restore): adopt
+            # the existing account so its orders stay reachable. The app
+            # saves the canonical app_id returned below. API key alone
+            # is never enough (it is shared with other websites).
+            if not hmac.compare_digest(clash.secret_hash, secret_hash):
+                raise HTTPException(409, "API key already used by another app")
+            account = clash
+            app_id = account.id
+    if not account:
         suffix = _sha256_hex(app_id)[:20]
         user = User(name=(data.payee_name or "Kalam Pay App")[:120],
                     username=f"app_{suffix}", email=f"app_{suffix}@app.local",
@@ -1089,8 +1133,15 @@ def app_pending_orders(request: Request, db=Depends(get_db)):
     account = app_from_secret(request, db)
     expire_orders(db)
     rows = (db.query(Order)
-            .filter_by(app_account_id=account.id, source="api", status="PENDING")
+            .filter(Order.source == "api", Order.status == "PENDING",
+                    (Order.app_account_id == account.id)
+                    | ((Order.app_account_id.is_(None))
+                       & (Order.user_id == account.user_id)))
             .order_by(Order.created_at.desc()).limit(50).all())
+    for o in rows:
+        if not o.app_account_id:
+            o.app_account_id = account.id
+    db.commit()
     return {"orders": [order_public(o, request, detail=True) for o in rows]}
 
 @app.post("/api/app/orders/{order_id}/mark-success")
@@ -1102,12 +1153,21 @@ def app_mark_success(order_id: str, data: AppMarkSuccessIn, request: Request,
     rate_limit(request, "app-mark-success", 120, 60)
     account = app_from_secret(request, db)
     order = db.get(Order, order_id)
-    if not order or order.app_account_id != account.id:
+    if not order:
         raise HTTPException(404, "Order not found for this app")
+    if order.app_account_id != account.id:
+        # Ownership repair: same underlying account user but a stale/
+        # missing app link. Re-link so the page can flip. (UPI match is
+        # NOT proof — UPI ids are public on the pay page.)
+        if order.user_id != account.user_id:
+            raise HTTPException(404, "Order not found for this app")
+        order.app_account_id = account.id
+        if not order.source:
+            order.source = "website"
     if order.status == "SUCCESS":
+        db.commit()
         return {"ok": True, "order_id": order.id, "status": "SUCCESS", "already": True}
-    if order.status == "FAILED":
-        raise HTTPException(409, "Order already failed")
+    # FAILED is not terminal against a phone-verified real payment.
     # A payment the app verified by SMS/notification is real money even if
     # the sync arrives late (Render sleep, phone offline, retry queue):
     # never reject it for expiry, or the customer page stays stuck.
@@ -1124,7 +1184,7 @@ def app_mark_success(order_id: str, data: AppMarkSuccessIn, request: Request,
 # ---------- public payment page data ----------
 @app.get("/api/pay/{order_id}")
 def public_pay(order_id: str, request: Request, db=Depends(get_db)):
-    rate_limit(request, "pay-status", 120, 60)
+    rate_limit(request, "pay-status", 600, 60)
     expire_orders(db)
     order = db.get(Order, order_id)
     if not order: raise HTTPException(404, "Payment not found")
@@ -1195,6 +1255,8 @@ if os.path.isdir(os.path.join(FRONTEND_DIST, "assets")):
 
 @app.get("/{full_path:path}")
 def spa_fallback(full_path: str):
+    if full_path.startswith("api/"):
+        return JSONResponse({"detail": "Not found"}, status_code=404)
     index = os.path.join(FRONTEND_DIST, "index.html")
     if os.path.isfile(index): return FileResponse(index)
     return JSONResponse({"app": APP_NAME, "message": "Frontend not built yet. Run: cd frontend && npm install && npm run build"})

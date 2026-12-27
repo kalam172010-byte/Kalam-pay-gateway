@@ -104,24 +104,48 @@ function PayPage({ orderId }: { orderId: string }) {
   useEffect(() => {
     let alive = true
     let haveData = false
+    let inFlight = false
+    let seq = 0
+    let done = false
     const load = async () => {
+      if (!alive || inFlight || done) return
+      inFlight = true
+      const mySeq = ++seq
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 10000)
       try {
-        const r = await fetch(`/api/pay/${encodeURIComponent(orderId)}`, { cache: 'no-store' })
+        const r = await fetch(`/api/pay/${encodeURIComponent(orderId)}?t=${Date.now()}`,
+          { cache: 'no-store', signal: ctrl.signal })
         if (!r.ok) throw new Error(r.status === 404 ? 'Payment link not found' : 'Could not load payment')
         const j = (await r.json()) as PayData
-        if (!alive) return
+        if (!alive || mySeq !== seq) return
         haveData = true
         setData(j)
         setError('')
         if (j.server_time) setServerOffset(new Date(j.server_time).getTime() - Date.now())
+        if (j.status === 'SUCCESS') done = true
       } catch (e) {
         if (alive && !haveData) setError(e instanceof Error ? e.message : 'Could not load payment')
+      } finally {
+        clearTimeout(timer)
+        inFlight = false
       }
     }
     load()
-    const poll = setInterval(load, 3000)
+    // Poll even past expiry: a payment verified late in the app must
+    // still flip this page to Payment Success without refresh.
+    const poll = setInterval(load, 2000)
     const tick = setInterval(() => setNow(Date.now()), 1000)
-    return () => { alive = false; clearInterval(poll); clearInterval(tick) }
+    const wake = () => { if (document.visibilityState === 'visible') load() }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('online', wake)
+    window.addEventListener('focus', wake)
+    return () => {
+      alive = false; clearInterval(poll); clearInterval(tick)
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('online', wake)
+      window.removeEventListener('focus', wake)
+    }
   }, [orderId])
 
   if (error && !data) {
@@ -197,6 +221,7 @@ function PayPage({ orderId }: { orderId: string }) {
         <h1 className="mt-3 text-3xl font-extrabold text-rose-300">Payment Expired</h1>
         <p className="mt-3 text-indigo-100/90">This payment link has expired.</p>
         <p className="mt-2 text-sm text-indigo-200/70">Please ask for a new payment link. Do not pay this QR.</p>
+        <p className="mt-2 text-sm font-semibold text-amber-200">Already paid? Stay on this page — Payment Success will show here automatically.</p>
       </Shell>
     )
   }
