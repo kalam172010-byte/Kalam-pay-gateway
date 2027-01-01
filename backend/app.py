@@ -616,7 +616,7 @@ def startup():
         threading.Thread(target=worker_loop, daemon=True).start()
 
 @app.get("/api/health")
-def health(): return {"ok": True, "app": APP_NAME, "mode": "app-only-payment-page", "version": "2.4"}
+def health(): return {"ok": True, "app": APP_NAME, "mode": "app-only-payment-page", "version": "2.5"}
 
 class RegisterIn(BaseModel):
     name: str; username: str; email: str; password: str; accept_terms: bool = False

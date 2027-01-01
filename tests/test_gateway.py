@@ -358,4 +358,4 @@ def test_identity_repair_and_ownership_repair():
     # Expire never overwrites SUCCESS.
     gw.expire_orders(gw.SessionLocal())
     assert client.get(f"/api/pay/{o3['order_id']}").json()["status"] == "SUCCESS"
-    assert client.get("/api/health").json()["version"] == "2.4"
+    assert client.get("/api/health").json()["version"] == "2.5"
