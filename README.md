@@ -69,6 +69,27 @@ a payment link wakes the service; upgrade later for 24/7.
 Old website accounts/orders data is preserved in the database (additive
 changes only) but the old dashboard/login APIs return 410.
 
+## Homepage + Download APK
+
+The homepage (`/`) shows ONLY a short About (English + Tamil) and a
+**Download APK** button — nothing else. The button downloads the latest
+Android app from `GET /download/apk` (also `/download`);
+`GET /api/app-info` returns its version/size/sha256 and
+`GET /api/health` includes `apk_version`.
+
+**Updating the hosted APK with every new app version (one step):**
+
+```bash
+python3 tools/update_apk.py /path/to/kalam-pay-gateway-vX.Y.apk \
+    --version-name X.Y --version-code N
+```
+
+That regenerates `backend/apk/kalam-pay-gateway.apk.b64` (the APK stored
+base64, because the GitHub snapshot push carries UTF-8 text only) and
+`backend/apk/apk.json` (version, filename, size, sha256), and verifies
+the round-trip hash. Then push those two files; Render redeploys and the
+homepage button serves the new APK. Never edit the .b64 by hand.
+
 ## Run locally / tests
 
 ```bash

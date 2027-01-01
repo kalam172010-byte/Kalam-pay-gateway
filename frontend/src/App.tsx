@@ -74,23 +74,43 @@ function Shell({ data, children }: { data: PayData | null; children: React.React
 }
 
 function Landing() {
+  // Homepage = About + Download APK only (Kalam's ask). Version/size come
+  // from /api/app-info so the button always matches the hosted APK.
+  const [info, setInfo] = useState<{ version_name: string; size_bytes: number } | null>(null)
+  useEffect(() => {
+    fetch('/api/app-info', { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(j => { if (j) setInfo(j) })
+      .catch(() => {})
+  }, [])
+  const version = info?.version_name || '2.5'
+  const sizeKb = Math.round((info?.size_bytes || 373323) / 1024)
   return (
     <Shell data={null}>
       <BrandHeader data={null} />
       <h1 className="grad-text mt-2 text-3xl font-extrabold">Kalam Pay Gateway</h1>
       <p className="mt-4 leading-relaxed text-indigo-100/90">
-        Payment links are created in the Kalam Pay Gateway app.
-        Customers: open the payment link you received to pay.
+        About: Kalam Pay Gateway is a UPI payment app. Create a payment
+        link in the app, customer scans and pays the exact amount, and
+        the payment confirms automatically — money goes straight to
+        your UPI ID.
       </p>
-      <p className="mt-3 text-sm text-indigo-200/70">
-        Everything — orders, settings, API and payment confirmation —
-        is inside the app. This website only shows the payment page.
+      <p className="mt-3 leading-relaxed text-indigo-100/90">
+        இது ஒரு UPI payment app. App-ல payment link create பண்ணுங்க,
+        customer scan பண்ணி exact amount pay பண்ணுவார், payment தானா
+        confirm ஆகும். பணம் நேரா உங்க UPI ID-க்கே வரும்.
       </p>
-      <div className="mt-6 flex items-center justify-center gap-2 text-xs font-bold text-indigo-200/80">
-        <span className="rounded-full bg-white/10 px-3 py-1">🔒 Secure UPI</span>
-        <span className="rounded-full bg-white/10 px-3 py-1">⚡ Instant confirm</span>
-        <span className="rounded-full bg-white/10 px-3 py-1">📱 App verified</span>
-      </div>
+      <a href="/download/apk" download
+        className="btn mt-6 w-full text-lg text-white"
+        style={{ background: 'linear-gradient(120deg, #1565D8, #0E9F4E)', boxShadow: '0 14px 30px rgba(21,101,216,.4)' }}>
+        ⬇️ Download APK
+      </a>
+      <p className="mt-3 text-sm font-semibold text-indigo-200/80">
+        Android app v{version} · {sizeKb} KB
+      </p>
+      <p className="mt-1 text-xs text-indigo-200/60">
+        Android only. If your phone asks, allow install from browser.
+      </p>
     </Shell>
   )
 }

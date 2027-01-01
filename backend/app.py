@@ -576,6 +576,8 @@ async def security_headers(request, call_next):
     path = request.url.path
     if path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
+    elif path.startswith("/download"):
+        resp.headers["Cache-Control"] = "public, max-age=3600"
     elif path.startswith("/assets/"):
         resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     else:
@@ -615,8 +617,59 @@ def startup():
     if EMBEDDED_WORKER and os.getenv("DISABLE_EMBEDDED_WORKER") != "1":
         threading.Thread(target=worker_loop, daemon=True).start()
 
+# ---------- hosted Android APK (homepage Download APK button) ----------
+# Stored base64 in backend/apk/ because the GitHub snapshot push carries
+# UTF-8 text only. Update with: python3 tools/update_apk.py <apk> \
+#   --version-name X.Y --version-code N   (see README)
+APK_DIR = os.path.join(os.path.dirname(__file__), "apk")
+_apk_cache = {}
+
+def _hosted_apk():
+    """(metadata dict, apk bytes) or (None, None) if not present."""
+    if "meta" not in _apk_cache:
+        try:
+            with open(os.path.join(APK_DIR, "apk.json")) as f:
+                meta = json.load(f)
+            with open(os.path.join(APK_DIR, "kalam-pay-gateway.apk.b64")) as f:
+                data = base64.b64decode(f.read())
+            if len(data) != meta["size_bytes"] or \
+                    hashlib.sha256(data).hexdigest() != meta["sha256"]:
+                raise ValueError("hosted APK does not match apk.json")
+            _apk_cache["meta"], _apk_cache["data"] = meta, data
+        except Exception:
+            _apk_cache["meta"], _apk_cache["data"] = None, None
+    return _apk_cache["meta"], _apk_cache["data"]
+
 @app.get("/api/health")
-def health(): return {"ok": True, "app": APP_NAME, "mode": "app-only-payment-page", "version": "2.5"}
+def health():
+    meta, _ = _hosted_apk()
+    return {"ok": True, "app": APP_NAME, "mode": "app-only-payment-page",
+            "version": "2.5", "apk_version": meta["version_name"] if meta else None}
+
+@app.get("/api/app-info")
+def app_info():
+    meta, _ = _hosted_apk()
+    if not meta:
+        raise HTTPException(404, "APK not available")
+    return {"app": APP_NAME, "version_name": meta["version_name"],
+            "version_code": meta["version_code"], "filename": meta["filename"],
+            "size_bytes": meta["size_bytes"], "sha256": meta["sha256"],
+            "download_url": "/download/apk"}
+
+@app.get("/download/apk")
+@app.get("/download")
+def download_apk():
+    meta, data = _hosted_apk()
+    if not meta:
+        raise HTTPException(404, "APK not available")
+    return Response(content=data,
+                    media_type="application/vnd.android.package-archive",
+                    headers={
+                        "Content-Disposition":
+                            f'attachment; filename="{meta["filename"]}"',
+                        "Content-Length": str(len(data)),
+                        "ETag": f'"{meta["sha256"]}"',
+                    })
 
 class RegisterIn(BaseModel):
     name: str; username: str; email: str; password: str; accept_terms: bool = False

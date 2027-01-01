@@ -359,3 +359,39 @@ def test_identity_repair_and_ownership_repair():
     gw.expire_orders(gw.SessionLocal())
     assert client.get(f"/api/pay/{o3['order_id']}").json()["status"] == "SUCCESS"
     assert client.get("/api/health").json()["version"] == "2.5"
+
+# ---- homepage: About + Download APK only ----
+def test_download_apk_serves_exact_hosted_file():
+    meta_path = os.path.join(os.path.dirname(__file__), "..", "backend", "apk", "apk.json")
+    meta = json.load(open(meta_path))
+    for path in ("/download/apk", "/download"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        assert r.headers["content-type"].startswith(
+            "application/vnd.android.package-archive")
+        assert f'attachment; filename="{meta["filename"]}"' in \
+            r.headers["content-disposition"]
+        assert len(r.content) == meta["size_bytes"]
+        assert hashlib.sha256(r.content).hexdigest() == meta["sha256"]
+        assert r.content[:4] == b"PK\x03\x04"  # real APK/ZIP bytes
+    info = client.get("/api/app-info")
+    assert info.status_code == 200
+    body = info.json()
+    assert body["version_name"] == meta["version_name"]
+    assert body["version_code"] == meta["version_code"]
+    assert body["size_bytes"] == meta["size_bytes"]
+    assert body["download_url"] == "/download/apk"
+    health = client.get("/api/health").json()
+    assert health["version"] == "2.5"
+    assert health["apk_version"] == meta["version_name"]
+
+def test_homepage_about_and_download_only():
+    src = open(os.path.join(os.path.dirname(__file__), "..",
+                            "frontend", "src", "App.tsx")).read()
+    landing = src[src.index("function Landing()"):src.index("function PayPage")]
+    assert "About:" in landing and "Download APK" in landing
+    assert 'href="/download/apk"' in landing
+    for banned in ("login", "dashboard", "register", "settings"):
+        assert banned not in landing.lower(), banned
+    # Payment page untouched: still polls and shows Payment Success
+    assert "Payment Success" in src and "/api/pay/" in src
